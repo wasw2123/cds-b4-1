@@ -1,0 +1,141 @@
+# 리눅스 서버 운영 및 시스템 관제 자동화 — 요구사항 수행 내역서
+
+Ubuntu 22.04 LTS 리눅스 환경에서 다중 사용자 권한 분리, 네트워크 보안(SSH · UFW), 애플리케이션 배포 환경 구성, Bash 관제 자동화 스크립트(`monitor.sh`), 그리고 `cron` 주기 실행까지 서버 운영 전 과정을 설계·구축하고 검증한 수행 내역서입니다.
+
+## 1. 실습 환경 및 제출 산출물
+
+- **실습 환경**: Ubuntu 22.04 LTS (Docker 컨테이너 `ubuntu-port-test`, ARM64 / `--cap-add=NET_ADMIN`, `-p 20022:20022 -p 15034:15034`)
+- **제출 산출물**
+  1. **요구사항 수행 내역서**: 본 문서 (`README.md`) 및 증거 스크린샷 (`docs/screenshot/`)
+  2. **자동화 스크립트**: `monitor.sh` (컨테이너 경로: `/home/agent-admin/agent-app/bin/monitor.sh`)
+- **참고 문서**: [학습·진행 가이드](./docs/mission-guide.md) · [핵심 개념 사전](./docs/concepts.md)
+
+## 2. 필수 증거 자료 체크리스트
+
+| 번호 | 필수 증거 항목 | 상태 | 검증 기준 |
+| :---: | :--- | :---: | :--- |
+| 1 | SSH 포트 변경(`20022`) 및 Root 원격 접속 차단 | 완료 | `sshd -T`, `ss -tulpn` (`0.0.0.0:20022` LISTEN) |
+| 2 | 방화벽(UFW) 활성화 및 `20022/tcp`, `15034/tcp`만 허용 | 완료 | `ufw status` (`Status: active`, 2개 포트 ALLOW) |
+| 3 | 계정 3개(`agent-admin`/`dev`/`test`) · 그룹 2개(`agent-common`/`core`) 생성 | 완료 | `/etc/group`, `id`, `/etc/passwd` (`/bin/bash`) |
+| 4 | 디렉토리 구조 및 권한(SetGID · ACL 포함) 확인 | 완료 | `ls -ld`, `getfacl`, `agent-test` 접근 격리 테스트 |
+| 5 | 앱 Boot Sequence 5단계 `[OK]` 및 `Agent READY`, `15034` LISTEN | 완료 | `agent-app-linux-arm64` 실행, `ss -tulpn`, `ps aux` |
+| 6 | `monitor.sh` 실행 결과(프로세스/포트/방화벽/리소스/경고) | 완료 | `agent-admin` 실행 출력 확인 |
+| 7 | `/var/log/agent-app/monitor.log` 누적 기록 확인 | 완료 | `tail -n 10 /var/log/agent-app/monitor.log` |
+| 8 | `crontab` 매분 실행 등록 및 자동 실행 확인(1분 후 로그 증가) | 완료 | `crontab -l`, `22:34:01` → `22:35:02` → `22:36:01` 누적 |
+
+## 3. 단계별 수행 내역 및 증거 자료
+
+### 3-1. 기본 보안 및 네트워크 설정 (SSH · UFW)
+
+#### SSH 설정 변경
+- `/etc/ssh/sshd_config` 원본 백업 후 `Port 20022`, `PermitRootLogin no` 적용
+- 권한 분리 디렉토리(`/run/sshd`) 생성 후 `sshd -t` 문법 검사 통과 및 `service ssh restart` 적용
+- `sshd -T | grep -E "port|permitrootlogin"` 및 `ss -tulpn`으로 `0.0.0.0:20022` / `[::]:20022` LISTEN 검증
+
+![SSH 설정 최종 적용 값 확인](docs/screenshot/CleanShot%202026-12-07%20at%2012.59.25@2x.png)
+
+![SSH 20022 포트 LISTEN 확인](docs/screenshot/CleanShot%202026-12-07%20at%2013.57.19@2x.png)
+
+#### 방화벽(UFW) 화이트리스트 구성
+- 방화벽 활성화 전 `ufw allow 20022/tcp`, `ufw allow 15034/tcp` 규칙을 선등록해 원격 접속 차단 사고 예방
+- `ufw enable` 활성화 후 `ufw status`로 `Status: active` 및 허용 포트 2개(`20022/tcp`, `15034/tcp`)만 열려 있음을 확인
+
+![UFW 방화벽 활성화 및 포트 2개 허용 확인](docs/screenshot/CleanShot%202026-12-07%20at%2012.20.04@2x.png)
+
+### 3-2. 계정 · 그룹 · 권한 체계 (협업 + 최소 권한 + ACL)
+
+#### 계정 및 그룹 구성
+- **계정**: `agent-admin`(운영/cron), `agent-dev`(개발/`monitor.sh` 작성), `agent-test`(QA) — 3개 계정 모두 로그인 쉘 `/bin/bash` 통일
+- **그룹**: `agent-common`(`agent-admin`, `agent-dev`, `agent-test`), `agent-core`(`agent-admin`, `agent-dev`)
+
+![그룹 및 소속 멤버 확인](docs/screenshot/CleanShot%202026-12-07%20at%2013.09.59@2x.png)
+
+![계정별 id 및 소속 그룹 확인](docs/screenshot/CleanShot%202026-12-07%20at%2013.59.01@2x.png)
+
+![계정별 기본 쉘(/bin/bash) 확인](docs/screenshot/CleanShot%202026-12-07%20at%2014.21.19@2x.png)
+
+#### 디렉토리 구조 · 권한 · ACL 정책
+
+| 경로 | 소유자 : 그룹 | 권한 | ACL / 정책 |
+| :--- | :--- | :---: | :--- |
+| `/home/agent-admin` | `agent-admin : agent-admin` | `750` (`+`) | `setfacl -m g:agent-common:x` (홈 목록 비공개, 통과만 허용) |
+| `/home/agent-admin/agent-app` | `agent-admin : agent-common` | `750` | 앱 루트 디렉토리 (`other` 차단) |
+| `/home/agent-admin/agent-app/upload_files` | `agent-admin : agent-common` | `2770` (`+`) | SetGID + Default ACL(`g:agent-common:rwx`), 3명 협업 R/W |
+| `/home/agent-admin/agent-app/api_keys` | `agent-admin : agent-core` | `2770` (`+`) | SetGID + Default ACL(`g:agent-core:rwx`), 핵심 2명 전용 |
+| `/var/log/agent-app` | `agent-admin : agent-core` | `2770` (`+`) | SetGID + Default ACL(`g:agent-core:rwx`), 핵심 2명 전용 |
+
+![디렉토리 소유자 및 권한(ls -ld) 확인](docs/screenshot/CleanShot%202026-12-07%20at%2014.09.57@2x.png)
+
+![디렉토리 ACL(getfacl) 확인 1](docs/screenshot/CleanShot%202026-12-08%20at%2020.55.40.png)
+
+![디렉토리 ACL(getfacl) 확인 2](docs/screenshot/CleanShot%202026-12-08%20at%2020.55.46.png)
+
+- `su - agent-test` 전환 후 실전 격리 테스트: `upload_files` 쓰기 성공 / `api_keys` 읽기·쓰기 `Permission denied` 확인
+
+![agent-test 권한 격리 테스트](docs/screenshot/CleanShot%202026-12-07%20at%2013.51.43@2x.png)
+
+### 3-3. 애플리케이션 실행 환경 구성
+
+#### 환경 변수 및 비밀 키 파일
+- `agent-admin`의 `~/.bashrc`에 5개 환경 변수 영구 등록 후 `source ~/.bashrc` 반영
+  ```bash
+  export AGENT_HOME="/home/agent-admin/agent-app"
+  export AGENT_PORT=15034
+  export AGENT_UPLOAD_DIR="$AGENT_HOME/upload_files"
+  export AGENT_KEY_PATH="$AGENT_HOME/api_keys"
+  export AGENT_LOG_DIR="/var/log/agent-app"
+  ```
+- 실제 제공 바이너리(`agent-app-linux-arm64`) 검증 기준에 맞춰 `AGENT_KEY_PATH`는 디렉토리 경로(`/home/agent-admin/agent-app/api_keys`)로, 키 파일은 `secret.key`(`agent_api_key_test` 1줄, 권한 `640`)로 구성
+- 일반 계정(`agent-admin`)으로 실행해 Boot Sequence 5단계 `[OK]` 및 `Agent READY` 확인 후, `nohup ./agent-app-linux-arm64 > /tmp/agent.out 2>&1 &`로 백그라운드 기동하여 `0.0.0.0:15034` LISTEN(`pid=4568`) 검증
+
+![앱 Boot Sequence 5단계 OK 및 Agent READY 확인](docs/screenshot/CleanShot%202026-12-08%20at%2020.48.25.png)
+
+![0.0.0.0:15034 포트 LISTEN 확인](docs/screenshot/CleanShot%202026-12-08%20at%2021.00.37.png)
+
+![백그라운드 실행 프로세스(ps aux) 확인](docs/screenshot/CleanShot%202026-12-08%20at%2021.02.04.png)
+
+### 3-4. 시스템 관제 자동화 스크립트 (`monitor.sh`)
+
+- **파일 정책**: `/home/agent-admin/agent-app/bin/monitor.sh` — `chown agent-dev:agent-core`, `chmod 750` (`rwxr-x---`)
+- **최소 권한 `sudoers` 위임**: `agent-admin`이 비밀번호 없이 방화벽 상태만 조회할 수 있도록 `/etc/sudoers.d/agent-admin`(`chmod 440`, `visudo -c` 검증)에 `/usr/sbin/ufw status` 1개 명령만 `NOPASSWD` 허용
+- **핵심 구현 기능 (순수 Bash)**
+  1. **Health Check (`exit 1`)**: `pgrep -f -n "agent-app-linux-arm64"`로 워커 PID 1개 확인 + `ss -tln | grep -q ":15034 "`로 포트 LISTEN 확인 (비정상 시 즉시 `exit 1`)
+  2. **방화벽 점검 (경고 전용)**: `sudo ufw status` 비활성 시 `[WARNING]` 출력 후 종료하지 않고 계속 진행
+  3. **자원 수집 및 임계값 경고**: `top -bn2 -d 0.2` + `awk`(`gsub(/,/, " ")`로 고정폭 공백 누락 방지), `free`, `df -P /`로 CPU · MEM · Root DISK 수집 후 `awk` 소수점 비교(`CPU > 20%`, `MEM > 10%`, `DISK > 80%`)
+  4. **로그 기록 및 용량 관리**: `/var/log/agent-app/monitor.log`에 `[YYYY-MM-DD HH:MM:SS] PID:... CPU:..% MEM:..% DISK_USED:..%` 포맷 이어쓰기(`>>`), 기록 전 `stat -c%s`로 `10MB` 초과 시 `.9 → .10`부터 거꾸로 순환해 최대 10개 유지
+  5. **`cron` 환경 대비**: 스크립트 상단에 `export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"` 고정
+
+![monitor.sh 수동 실행 및 로그 기록 확인](docs/screenshot/CleanShot%202026-12-10%20at%2003.04.57.png)
+
+### 3-5. 자동 실행 (`cron`) 등록 및 검증
+
+- `root`에서 `service cron start`로 `cron` 데몬 기동
+- `su - agent-admin`에서 `crontab -e`로 매분 실행 등록 및 `crontab -l` 확인
+  ```cron
+  * * * * * /home/agent-admin/agent-app/bin/monitor.sh >/dev/null 2>&1
+  ```
+- 1~2분 경과 후 `tail -n 10 /var/log/agent-app/monitor.log`에서 `22:34:01` → `22:35:02` → `22:36:01` 매분 자동 누적 확인
+
+![agent-admin crontab 등록 확인](docs/screenshot/CleanShot%202026-12-10%20at%2007.37.55@2x.png)
+
+![monitor.log 매분 자동 누적 확인](docs/screenshot/CleanShot%202026-12-10%20at%2007.36.04@2x.png)
+
+## 4. 과제 핵심 목표 정리
+
+1. **SSH 포트 변경 및 Root 원격 접속 차단**: 기본 22번 포트는 자동화 스캔·무차별 대입 공격의 최우선 표적이며, `root` 직접 로그인을 막고 일반 계정 + `sudo`를 써야 공격 표면을 줄이고 작업자별 감사 추적(Audit)이 가능합니다.
+2. **방화벽 화이트리스트 정책**: 기본 인바운드 차단(Default Deny) 상태에서 꼭 필요한 서비스 포트(`20022/tcp`, `15034/tcp`)만 명시적으로 허용해 불필요한 포트 노출을 원천 차단합니다.
+3. **역할 기반 계정/그룹과 ACL 분리**: 공유 협업 영역(`upload_files` → `agent-common`)과 민감 영역(`api_keys`, `/var/log/agent-app` → `agent-core`)을 격리하고, SetGID(`2770`)로 그룹 상속을, ACL(`g:agent-common:x`, Default ACL)로 최소 통과·권한 상속을 보장합니다.
+4. **환경 변수로 실행 환경 고정**: 경로·포트·키 위치를 코드와 분리해 환경별 재사용성과 보안을 높이고, `~/.bashrc` + `export` + `source`로 영구 반영 후 `env`로 검증합니다.
+5. **Bash 관제 자동화 흐름**: 프로세스·포트 생존 여부를 우선 판별(실패 시 `exit 1`)하고, 방화벽과 CPU/메모리/디스크 수치를 정형 로그로 남겨 장애 시 시계열 데이터로 원인을 추적할 수 있게 합니다.
+6. **`cron` 주기 실행과 로그 보존 정책**: 사람 개입 없이 매분 상태를 수집하되, 로그가 무한정 쌓여 디스크 고갈(Disk Full) 장애로 이어지지 않도록 크기 기반 순환(10MB/10개)과 기간별 압축·삭제 정책이 필수입니다.
+
+## 5. 주요 트러블슈팅 요약
+
+| 영역 | 발생 이슈 | 원인 및 해결 |
+| :--- | :--- | :--- |
+| Docker 환경 | `docker run -d` 즉시 종료 / `sshd -t` `/run/sshd` 누락 | PID 1 유지용 `-dit` + 방화벽용 `--cap-add=NET_ADMIN` 적용, `service ssh start`로 `/run/sshd` 생성 |
+| 권한 · 쉘 | 상위 폴더 `777 root:root`, `upload-files` 오타, 기본 쉘 `/bin/sh` | `mv`로 `upload_files` 수정, `chown`/`chmod 750` + ACL(`g:agent-common:x`) 적용, `usermod -s /bin/bash` 통일 |
+| 앱 실행 | 문서(`t_secret.key`)와 실제 바이너리 기대값 불일치 | 부팅 에러 로그(`Expected: .../api_keys`) 확인 후 `AGENT_KEY_PATH` 및 `secret.key`로 정렬 |
+| `monitor.sh` | `agent-admin` 실행 시 `Permission denied`, `ufw status` 권한 오류 | `chown agent-dev:agent-core` + `chmod 750` 적용, `/etc/sudoers.d/agent-admin`에 `/usr/sbin/ufw status`만 `NOPASSWD` 위임 |
+| CPU 파싱 | `top` CPU 사용률이 항상 `100.0%` 출력 | 유휴율 `100.0`일 때 5칸 고정폭(`ni,100.0 id,`) 공백 누락 → `top -bn2 -d 0.2` + `awk` `gsub(/,/, " ")`로 해결 |
+| `cron` 등록 | `crontab -e` 뒤에 스케줄을 인자로 넘겨 미등록 | `crontab -e`로 편집기를 연 뒤 스케줄 작성·저장하고 `crontab -l` 및 `monitor.log` 증가로 검증 |
