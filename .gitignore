@@ -1,0 +1,27 @@
+# Mission archives & binaries
+agent-app.zip
+agent-app-linux-*
+*.zip
+*.tar.gz
+*.gz
+
+# Secrets & environment files
+*.key
+.env
+.env.*
+
+# Logs & temporary / backup files
+*.log
+nohup.out
+*.tmp
+*.bak
+*.backup
+
+# macOS & editor files
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
