@@ -18,6 +18,22 @@
 - **패키지 목록 초기화**: 공식 Ubuntu 이미지는 용량을 줄이려고 로컬 패키지 인덱스를 비워두고 배포됩니다. 그래서 `apt install` 전에 반드시 `apt update`를 먼저 실행해야 합니다.
 - **`systemctl` vs `service`**: 일반 VM은 `systemd`가 PID 1이라 `systemctl restart ssh`를 쓰지만, 일반 Docker 컨테이너에는 `systemd`가 없어 **`service ssh restart`** 형태로 데몬을 제어합니다.
 
+### 실습에 설치한 필수 패키지 요약
+공식 Ubuntu 22.04 Docker 이미지는 최소 구성으로 배포되므로, 서버 운영·관제 실습을 위해 아래 패키지를 설치해 사용했습니다.
+
+| 패키지 | 대표 명령어 | 이번 프로젝트에서 쓴 이유 |
+| :--- | :--- | :--- |
+| **`openssh-server`** | `sshd`, `service ssh` | 원격 SSH 서버 데몬. 기본 포트 `22`를 `20022`로 변경하고 `root` 원격 접속 차단 |
+| **`ufw`** | `ufw` | 방화벽 관리 도구. `20022/tcp`, `15034/tcp` 두 포트만 화이트리스트로 허용 |
+| **`iproute2`** | `ss`, `ip` | 네트워크·소켓 조회 도구. `ss -tulpn` / `ss -tln`으로 `20022`, `15034` LISTEN 검증 |
+| **`sudo`** | `sudo`, `visudo` | 최소 관리자 권한 위임. `agent-admin`이 비밀번호 없이 `ufw status`만 실행하도록 `/etc/sudoers.d/` 구성 |
+| **`acl`** | `setfacl`, `getfacl` | 세밀한 확장 권한 제어. 홈 통과(`x`) 및 `upload_files`·`api_keys`·로그 폴더 Default ACL 상속 설정 |
+| **`cron`** | `crontab`, `service cron` | 주기적 작업 스케줄러. `monitor.sh`를 매분 자동 실행 등록 |
+| **`procps`** | `ps`, `top`, `free`, `pgrep` | 프로세스·자원 조회 도구 묶음. `monitor.sh`의 앱 생존(`pgrep`), CPU(`top`), 메모리(`free`), 프로세스(`ps`) 확인 |
+| **`nano`** | `nano` | 터미널 텍스트 편집기. `sshd_config`, `~/.bashrc`, `monitor.sh`, `crontab` 편집 |
+| **`unzip`** | `unzip` | ZIP 압축 해제 도구. `agent-app.zip` 배포 파일 압축 해제 |
+| **`logrotate`** | `logrotate` | OS 표준 로그 순환 데몬. `/etc/logrotate.d/agent-app`으로 10MB/10개 단위 자동 회전 구성·검증 |
+
 ## 1. 기본 보안 및 네트워크 (SSH · 방화벽)
 
 ### 데몬(Daemon)과 설정 반영 사이클

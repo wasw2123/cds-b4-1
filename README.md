@@ -8,6 +8,7 @@ Ubuntu 22.04 LTS 리눅스 환경에서 다중 사용자 권한 분리, 네트�
 - **제출 산출물**
   1. **요구사항 수행 내역서**: 본 문서 (`README.md`) 및 증거 스크린샷 (`docs/screenshot/`)
   2. **자동화 스크립트**: `monitor.sh` (컨테이너 경로: `/home/agent-admin/agent-app/bin/monitor.sh`)
+  3. **시스템 로그 순환 설정**: [`config/logrotate.d/agent-app`](./config/logrotate.d/agent-app) (시스템 적용 경로: `/etc/logrotate.d/agent-app`)
 - **참고 문서**: [학습·진행 가이드](./docs/mission-guide.md) · [핵심 개념 사전](./docs/concepts.md)
 
 ## 2. 필수 증거 자료 체크리스트
@@ -120,6 +121,55 @@ Ubuntu 22.04 LTS 리눅스 환경에서 다중 사용자 권한 분리, 네트�
 
 ![monitor.log 매분 자동 누적 확인](docs/screenshot/CleanShot%202026-12-10%20at%2007.36.04@2x.png)
 
+### 3-6. 시스템 레벨 `logrotate` 구성 및 스크립트 회전 신뢰성 보장
+
+용량 기반 로그 순환(10MB 초과 시 최대 10개 유지)은 **`monitor.sh` 내 스크립트 방식**과 **OS 표준 `logrotate` 설정**을 모두 갖추어 운영 환경에 따라 선택·적용할 수 있도록 구성했습니다.
+
+#### 시스템 `logrotate` 설정 파일 (`/etc/logrotate.d/agent-app`)
+저장소 내 [`config/logrotate.d/agent-app`](./config/logrotate.d/agent-app) 파일로 관리하며, 서버의 `/etc/logrotate.d/agent-app`에 배포합니다.
+
+```text
+/var/log/agent-app/monitor.log {
+    su agent-admin agent-core
+    size 10M
+    rotate 10
+    missingok
+    notifempty
+    copytruncate
+    create 660 agent-admin agent-core
+}
+```
+
+| 지시어 | 역할 및 선정 근거 |
+| :--- | :--- |
+| `su agent-admin agent-core` | `/var/log/agent-app`이 `2770` 그룹 쓰기 가능 디렉토리이므로, `root` 권한 회전 시 발생하는 `insecure permissions` 거부를 방지하고 최소 권한으로 회전 수행 |
+| `size 10M` / `rotate 10` | 로그 크기가 10MB를 초과할 때만 회전하고 `.1`~`.10`까지 최대 10개 보관 |
+| `missingok` / `notifempty` | 로그 파일이 아직 없거나 비어 있을 때 불필요한 오류·빈 회전 파일 생성 방지 |
+| `copytruncate` | 프로세스가 파일 디스크립터를 열고 기록 중이어도 복사 후 원본을 비워 로그 유실·재시작 없이 안전하게 순환 |
+| `create 660 agent-admin agent-core` | 회전 후 신규 로그 파일의 소유자·그룹·권한을 기존 정책(`agent-core` 협업, `other` 차단)과 동일하게 유지 |
+
+- **적용 및 문법·동작 사전 검증 (Dry-run)**
+  ```bash
+  sudo cp /workspace/config/logrotate.d/agent-app /etc/logrotate.d/agent-app
+  sudo chmod 644 /etc/logrotate.d/agent-app
+  sudo logrotate -d /etc/logrotate.d/agent-app
+  ```
+
+#### 스크립트 기반 회전의 작동·권한·동시실행 신뢰성 보장
+1. **권한 및 소유권 보장**:
+   - `/var/log/agent-app` 디렉토리에 SetGID(`2770`)와 Default ACL(`g:agent-core:rwx`)이 적용되어 있으며, `monitor.sh`는 `agent-admin`의 `crontab`으로 실행됩니다.
+   - 따라서 `mv` 기반 역순 회전(`.9 → .10`, ..., `monitor.log → monitor.log.1`)과 `>>`로 새로 생성되는 `monitor.log` 모두 `agent-admin:agent-core` 소유·그룹을 유지하며 `agent-test` 및 외부 계정의 접근을 차단합니다.
+2. **동시 실행(Concurrency / Race Condition) 방지**:
+   - `monitor.sh`는 1분 주기 `cron`으로 실행되고 1회 수행 시간이 약 0.5초 미만이라 정상 상태에서 겹칠 가능성은 매우 낮습니다.
+   - 다만 시스템 부하 지연이나 수동 실행이 겹칠 경우 두 프로세스가 동시에 `mv` 순환을 수행해 로그가 유실되는 경쟁 상태(Race Condition)를 원천 차단하려면, `flock` 기반 배타적 잠금(Non-blocking Lock)을 적용합니다.
+   ```bash
+   # crontab에 flock 적용 예시
+   * * * * * /usr/bin/flock -n /tmp/agent-monitor.lock /home/agent-admin/agent-app/bin/monitor.sh >/dev/null 2>&1
+   ```
+   - `flock -n`은 이전 실행이 잠금을 쥐고 있으면 대기하지 않고 즉시 종료해 중복 회전과 프로세스 누적을 방지합니다.
+3. **시스템 `logrotate`와 스크립트 회전의 역할 분리**:
+   - 실제 운영 서버에 `/etc/logrotate.d/agent-app`를 활성화할 때는 이중 회전으로 인한 파일 번호 꼬임을 막기 위해 `monitor.sh` 내부 회전 블록을 비활성화하고 `logrotate` 단일 주체로 일원화하는 것을 원칙으로 합니다.
+
 ## 4. 과제 핵심 목표 정리
 
 1. **SSH 포트 변경 및 Root 원격 접속 차단**: 기본 22번 포트는 자동화 스캔·무차별 대입 공격의 최우선 표적이며, `root` 직접 로그인을 막고 일반 계정 + `sudo`를 써야 공격 표면을 줄이고 작업자별 감사 추적(Audit)이 가능합니다.
@@ -139,3 +189,53 @@ Ubuntu 22.04 LTS 리눅스 환경에서 다중 사용자 권한 분리, 네트�
 | `monitor.sh` | `agent-admin` 실행 시 `Permission denied`, `ufw status` 권한 오류 | `chown agent-dev:agent-core` + `chmod 750` 적용, `/etc/sudoers.d/agent-admin`에 `/usr/sbin/ufw status`만 `NOPASSWD` 위임 |
 | CPU 파싱 | `top` CPU 사용률이 항상 `100.0%` 출력 | 유휴율 `100.0`일 때 5칸 고정폭(`ni,100.0 id,`) 공백 누락 → `top -bn2 -d 0.2` + `awk` `gsub(/,/, " ")`로 해결 |
 | `cron` 등록 | `crontab -e` 뒤에 스케줄을 인자로 넘겨 미등록 | `crontab -e`로 편집기를 연 뒤 스케줄 작성·저장하고 `crontab -l` 및 `monitor.log` 증가로 검증 |
+
+## 6. 운영 확장 및 장애 대응 가이드
+
+### 6-1. 감시 대상을 웹서버(Nginx / Apache)로 전환 시 체크리스트
+
+현재 `agent-app` 기준의 관제 체계(`monitor.sh`, UFW, `logrotate`)를 실무 웹서버(Nginx 또는 Apache)로 전환할 때 반드시 수정·검증해야 하는 매핑 포인트입니다.
+
+| 전환 항목 | 현재 (`agent-app`) | 웹서버 전환 (`Nginx` / `Apache`) | 핵심 변경 포인트 |
+| :--- | :--- | :--- | :--- |
+| **프로세스 이름** | `agent-app-linux-arm64` | `nginx` 또는 `apache2`(`httpd`) | Master + 다수 Worker 구조이므로 `pgrep -x nginx` 또는 PID 파일(`/run/nginx.pid`)로 Master 생존과 Worker 수 함께 확인 |
+| **리스닝 포트** | `15034/tcp` | `80/tcp` (HTTP), `443/tcp` (HTTPS) | `ss -tln` 감시 포트를 `:80 ` · `:443 `으로 변경하고, UFW에서 `80/tcp`, `443/tcp` 허용 및 미사용 `15034/tcp` 규칙 삭제 |
+| **로그 경로 · 회전** | `/var/log/agent-app/monitor.log` | `/var/log/nginx/access.log`, `error.log` (`/var/log/apache2/`) | 접속 로그 증가 속도가 빠르므로 `daily` + `maxsize` + `compress` 병행, 회전 후 `postrotate`로 `USR1` 시그널 전송해 로그 재오픈 |
+| **임계값 · 헬스 체크** | CPU `> 20%`, MEM `> 10%`, DISK `> 80%` | CPU `> 75%`, MEM `> 80%`, DISK `> 80%` + HTTP 상태 코드 | 웹 트래픽 스파이크에 맞춰 임계값 상향 조정, 단순 포트 LISTEN 외 HTTP 2xx/3xx 응답 코드 검증(`curl`) 추가 |
+| **실행 계정 · 권한** | `agent-admin:agent-core` | `www-data:www-data` (Ubuntu 기준) | Master는 `80/443` 바인딩을 위해 `root` 기동 후 Worker를 `www-data`로 강등, `logrotate`의 `su www-data adm` 및 로그 디렉토리 권한 정렬 |
+
+#### 웹서버 전환 실무 체크리스트
+- [ ] **프로세스 감지 수정**: `monitor.sh`의 `pgrep` 대상을 웹서버 프로세스명(`nginx`/`apache2`)으로 변경하고, Master PID(`/run/nginx.pid`) 존재 여부와 Worker 프로세스 생존 확인
+- [ ] **포트 및 방화벽 전환**: `ss -tln` 점검 포트를 `80`/`443`으로 교체하고 `ufw allow 80/tcp`, `ufw allow 443/tcp` 추가 및 기존 `15034/tcp` 규칙 정리
+- [ ] **애플리케이션 레벨 헬스 체크 추가**: 포트가 열려 있어도 `502 Bad Gateway`·`503 Service Unavailable` 상태일 수 있으므로 HTTP 응답 코드 및 타임아웃 점검 추가
+- [ ] **로그 경로 및 `logrotate` 재구성**: 웹서버 `access.log`/`error.log` 경로를 감시·수집 대상에 반영하고, `delaycompress`·`sharedscripts`·`postrotate`(재로드/USR1) 옵션 적용
+- [ ] **자원 임계값 재조정**: 정적 테스트 기준(`CPU 20%`, `MEM 10%`)을 운영 웹서버 평상시 베이스라인에 맞춰 재설정(예: CPU `75~80%`, MEM `80%`, DISK `80%`, 5xx 에러 급증 감지)
+- [ ] **실행 계정 및 `sudoers` 점검**: 웹서버 계정(`www-data`)과 관제 실행 계정(`agent-admin`) 간 로그 읽기 권한(`adm` 그룹 등) 확인 및 불필요한 권한 제거
+
+### 6-2. "프로세스는 있는데 포트 미개방(Not LISTEN)" 원인 및 단계별 점검 절차
+
+`pgrep` / `ps`에서는 프로세스가 살아 있는데 `ss -tln`에서 기대 포트가 열리지 않은(프로세스-포트 불일치) 상황의 주요 원인과 단계별 점검 절차입니다.
+
+#### 주요 발생 원인
+1. **포트 충돌 (`Address already in use`)**: 다른 서비스나 이전 잔존 프로세스가 이미 해당 포트를 점유하고 있어 바인딩에 실패한 경우
+2. **특권 포트 바인딩 권한 부족 (`Permission denied`)**: 일반 계정이 1024 미만 포트(`80`, `443` 등)에 바인딩하려다 권한이 부족해 실패한 경우
+3. **바인딩 인터페이스 불일치 (`127.0.0.1` vs `0.0.0.0`)**: 프로세스가 모든 인터페이스(`0.0.0.0`)가 아닌 루프백(`127.0.0.1`)에만 바인딩되어 외부 접속이 불가능한 경우
+4. **초기화 지연 · 행(Hang) · 좀비 상태**: 프로세스는 시작됐으나 환경 변수·키 파일·DB 연결 대기 중 멈추어 `listen()` 단계에 도달하지 못했거나, 좀비(`Z`) 상태인 경우
+5. **방화벽 및 네트워크 계층 차단**: 앱 자체는 정상 LISTEN 중이나 UFW 정책(`DENY`) 또는 Docker 포트 포워딩(`-p`) 누락으로 외부에서 포트가 닫혀 보이는 경우
+
+#### 단계별 점검 절차
+
+1. **1단계 — 프로세스 상태 및 실행 인자 확인**
+   - 프로세스가 정상 동작 중인지(`S`/`R`), 좀비(`Z`)·멈춤(`D`/`T`) 상태인지, 올바른 계정과 설정으로 기동됐는지 확인합니다.
+   - 확인 명령: `ps -ef | grep agent-app`, `ps -o pid,ppid,user,stat,etime,cmd -p <PID>`
+2. **2단계 — 리스닝 소켓 및 포트 점유 프로세스 확인 (`ss` / `lsof`)**
+   - 해당 포트를 어떤 프로세스가 점유하고 있는지, 그리고 대상 PID가 실제로 어떤 IP·포트(`127.0.0.1` vs `0.0.0.0`)에 바인딩했는지 대조합니다.
+   - 확인 명령: `ss -tulpn | grep 15034`, `lsof -i :15034`, `lsof -Pan -p <PID> -i`
+3. **3단계 — 애플리케이션 부팅·에러 로그에서 바인딩/권한 오류 확인**
+   - `Address already in use`, `Permission denied`, `Key not found` 등 `listen()` 이전 실패 원인을 로그에서 직접 확인합니다.
+   - 확인 명령: `tail -n 50 /tmp/agent.out`, `tail -n 50 /var/log/agent-app/monitor.log` (systemd 환경은 `journalctl -u <service> -n 50`)
+4. **4단계 — 방화벽(UFW) 및 컨테이너 포트 매핑 점검**
+   - 로컬에서는 LISTEN 중인데 외부 접속이 안 된다면 방화벽 규칙과 컨테이너 포트 포워딩을 점검합니다.
+   - 확인 명령: `ufw status verbose`, 호스트에서 `docker ps`로 `PORTS` 매핑 확인
+5. **5단계 — 로컬 vs 외부 연결 테스트로 차단 계층 분리**
+   - 서버 내부(`127.0.0.1:15034`) 접속은 성공하고 외부 IP 접속만 실패하면 **바인딩 주소 또는 방화벽** 문제이며, 내부 접속도 실패하면 **애플리케이션 바인딩/초기화 오류**로 확정합니다.
